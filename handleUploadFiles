@@ -1,0 +1,493 @@
+import type { User } from "@supabase/supabase-js";
+import { Copy, Film, Loader2, LogOut, Plus, RefreshCcw, UploadCloud, Video } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { supabase } from "@/integrations/supabase/client";
+import type { UploadManifest, UploadSessionResult } from "@/lib/editor-types";
+import { formatBytes, formatDuration, readMediaMetadata } from "@/lib/media-utils";
+
+interface StudioWorkspaceProps {
+  user: User;
+}
+
+interface ProjectRecord {
+  asset_order: unknown;
+  cover_thumb_path: string | null;
+  created_at: string;
+  id: string;
+  name: string;
+  timeline_json: unknown;
+  updated_at: string;
+  user_id: string;
+}
+
+interface AssetRecord {
+  created_at: string;
+  duration_ms: number | null;
+  filename: string;
+  fps: number | null;
+  height: number | null;
+  id: string;
+  metadata: Record<string, unknown> | null;
+  mime_type: string;
+  original_path: string;
+  project_id: string;
+  proxy_path: string | null;
+  size_bytes: number | null;
+  status: "uploading" | "processing" | "ready" | "failed";
+  thumb_path: string | null;
+  updated_at: string;
+  user_id: string;
+  width: number | null;
+}
+
+interface JobRecord {
+  created_at: string;
+  error_message: string | null;
+  id: string;
+  progress: number;
+  project_id: string;
+  status: "queued" | "running" | "done" | "failed";
+  type: "proxy" | "render";
+  updated_at: string;
+}
+
+interface AssetCard extends AssetRecord {
+  thumbUrl: string | null;
+}
+
+const signOut = async () => {
+  await supabase.auth.signOut();
+};
+
+const createProject = async (name: string) => {
+  const { data, error } = await supabase.from("projects").insert({ name }).select().single();
+  if (error) throw error;
+  return data as ProjectRecord;
+};
+
+const fetchProjects = async () => {
+  const { data, error } = await supabase.from("projects").select("*").order("updated_at", { ascending: false });
+  if (error) throw error;
+  return (data ?? []) as ProjectRecord[];
+};
+
+const fetchAssets = async (projectId: string) => {
+  const { data, error } = await supabase
+    .from("assets")
+    .select("*")
+    .eq("project_id", projectId)
+    .order("created_at", { ascending: false });
+
+  if (error) throw error;
+
+  const assets = (data ?? []) as AssetRecord[];
+
+  const thumbUrls = await Promise.all(
+    assets.map(async (asset) => {
+      if (!asset.thumb_path) return null;
+      const { data: signed, error: signedError } = await supabase.storage.from("thumbs").createSignedUrl(asset.thumb_path, 3600);
+      if (signedError) return null;
+      return signed.signedUrl;
+    }),
+  );
+
+  return assets.map((asset, index) => ({ ...asset, thumbUrl: thumbUrls[index] })) as AssetCard[];
+};
+
+const fetchJobs = async (projectId: string) => {
+  const { data, error } = await supabase
+    .from("jobs")
+    .select("id, project_id, type, status, progress, error_message, created_at, updated_at")
+    .eq("project_id", projectId)
+    .order("created_at", { ascending: false })
+    .limit(8);
+
+  if (error) throw error;
+  return (data ?? []) as JobRecord[];
+};
+
+const duplicateProject = async (projectId: string) => {
+  const { data, error } = await supabase.rpc("duplicate_project", { source_project_id: projectId });
+  if (error) throw error;
+  return data as string;
+};
+
+const createUploadSessions = async (projectId: string, manifests: UploadManifest[]) => {
+  const { data, error } = await supabase.functions.invoke("create-upload-session", {
+    body: { files: manifests, projectId },
+  });
+
+  if (error) throw error;
+  return data.sessions as UploadSessionResult[];
+};
+
+const finalizeUpload = async (payload: {
+  durationMs: number | null;
+  height: number | null;
+  sessionId: string;
+  sizeBytes: number;
+  thumbPath: string | null;
+  width: number | null;
+}) => {
+  const { error } = await supabase.functions.invoke("finalize-upload", { body: payload });
+  if (error) throw error;
+};
+
+const limitConcurrency = async <T,>(items: T[], limit: number, worker: (item: T) => Promise<void>) => {
+  const queue = [...items];
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (queue.length > 0) {
+      const item = queue.shift();
+      if (!item) return;
+      await worker(item);
+    }
+  });
+
+  await Promise.all(runners);
+};
+
+export const StudioWorkspace = ({ user }: StudioWorkspaceProps) => {
+  const queryClient = useQueryClient();
+  const [projectName, setProjectName] = useState("Untitled Reel");
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [uploadMessage, setUploadMessage] = useState<string | null>(null);
+  const [isUploading, setIsUploading] = useState(false);
+
+  const projectsQuery = useQuery({ queryKey: ["projects"], queryFn: fetchProjects });
+
+  const projects = projectsQuery.data ?? [];
+  const activeProjectId = selectedProjectId ?? projects[0]?.id ?? null;
+
+  const assetsQuery = useQuery({
+    enabled: Boolean(activeProjectId),
+    queryFn: () => fetchAssets(activeProjectId as string),
+    queryKey: ["assets", activeProjectId],
+    refetchInterval: 4000,
+  });
+
+  const jobsQuery = useQuery({
+    enabled: Boolean(activeProjectId),
+    queryFn: () => fetchJobs(activeProjectId as string),
+    queryKey: ["jobs", activeProjectId],
+    refetchInterval: 3000,
+  });
+
+  const createProjectMutation = useMutation({
+    mutationFn: createProject,
+    onSuccess: async (project) => {
+      setProjectName(`${project.name} 2`);
+      setSelectedProjectId(project.id);
+      await queryClient.invalidateQueries({ queryKey: ["projects"] });
+    },
+  });
+
+  const duplicateProjectMutation = useMutation({
+    mutationFn: duplicateProject,
+    onSuccess: async (projectId) => {
+      setSelectedProjectId(projectId);
+      await queryClient.invalidateQueries({ queryKey: ["projects"] });
+    },
+  });
+
+  const totalDuration = useMemo(
+    () => (assetsQuery.data ?? []).reduce((sum, asset) => sum + (asset.duration_ms ?? 0), 0),
+    [assetsQuery.data],
+  );
+
+  const handleCreateProject = async () => {
+    if (!projectName.trim()) return;
+    await createProjectMutation.mutateAsync(projectName.trim());
+  };
+
+  const handleUploadFiles = async (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files ?? []);
+    if (!activeProjectId || files.length === 0) return;
+
+    setUploadMessage(null);
+    setIsUploading(true);
+
+    try {
+      const manifests: UploadManifest[] = files.map((file) => ({
+        filename: file.name,
+        mimeType: file.type || "application/octet-stream",
+        sizeBytes: file.size,
+      }));
+
+      const sessions = await createUploadSessions(activeProjectId, manifests);
+      const filesByName = new Map(files.map((file) => [file.name, file]));
+
+      await limitConcurrency(sessions, 2, async (session) => {
+        const file = filesByName.get(session.filename);
+        if (!file) return;
+
+        const { error: uploadError } = await supabase.storage
+          .from(session.bucketName)
+          .uploadToSignedUrl(session.path, session.token, file);
+
+        if (uploadError) throw uploadError;
+
+        const metadata = await readMediaMetadata(file);
+        let thumbPath: string | null = null;
+
+        if (metadata.thumbBlob) {
+          thumbPath = `${user.id}/${activeProjectId}/${session.assetId}.jpg`;
+          const { error: thumbError } = await supabase.storage.from("thumbs").upload(thumbPath, metadata.thumbBlob, {
+            cacheControl: "3600",
+            contentType: "image/jpeg",
+            upsert: true,
+          });
+          if (thumbError) throw thumbError;
+        }
+
+        await finalizeUpload({
+          durationMs: metadata.durationMs,
+          height: metadata.height,
+          sessionId: session.sessionId,
+          sizeBytes: file.size,
+          thumbPath,
+          width: metadata.width,
+        });
+      });
+
+      setUploadMessage(`${files.length} file caricati. I job proxy sono stati messi in coda.`);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["assets", activeProjectId] }),
+        queryClient.invalidateQueries({ queryKey: ["jobs", activeProjectId] }),
+      ]);
+    } catch (error) {
+      setUploadMessage(error instanceof Error ? error.message : "Upload non riuscito.");
+    } finally {
+      setIsUploading(false);
+      event.target.value = "";
+    }
+  };
+
+  return (
+    <main className="relative min-h-screen overflow-hidden bg-background px-4 py-6 md:px-8 md:py-8">
+      <div className="absolute inset-0 bg-hero-radial opacity-90" />
+      <div className="pointer-events-none absolute inset-x-0 top-0 h-72 bg-grid-pattern opacity-50" />
+
+      <div className="relative mx-auto flex max-w-7xl flex-col gap-6">
+        <section className="surface-panel overflow-hidden rounded-[2rem] border border-border/60 px-6 py-6 md:px-8">
+          <div className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
+            <div className="max-w-3xl space-y-4">
+              <p className="inline-flex items-center gap-2 rounded-full border border-border/60 bg-secondary/50 px-3 py-1 text-xs font-semibold uppercase tracking-[0.28em] text-muted-foreground">
+                <Video className="h-3.5 w-3.5" />
+                Mobile video editor foundation
+              </p>
+              <div className="space-y-2">
+                <h1 className="font-display text-4xl leading-none text-foreground md:text-6xl">Studio mobile con upload diretto e job queue.</h1>
+                <p className="max-w-2xl text-sm leading-6 text-muted-foreground md:text-base">
+                  Primo milestone: account email, progetti persistenti, media library privata, signed upload URLs e coda proxy/render pronta per il worker FFmpeg server-side.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <Button onClick={() => void signOut()} size="lg" variant="outline">
+                <LogOut className="h-4 w-4" />
+                Logout
+              </Button>
+            </div>
+          </div>
+        </section>
+
+        <section className="grid gap-6 xl:grid-cols-[360px_minmax(0,1fr)]">
+          <Card className="surface-panel border-border/60">
+            <CardHeader className="space-y-3">
+              <CardTitle className="font-display text-2xl">Workspace</CardTitle>
+              <p className="text-sm leading-6 text-muted-foreground">Autenticato come {user.email}</p>
+            </CardHeader>
+            <CardContent className="space-y-5">
+              <div className="space-y-3 rounded-3xl border border-border/60 bg-secondary/35 p-4">
+                <label className="text-sm font-medium text-foreground">Nuovo progetto</label>
+                <Input className="h-12 rounded-2xl border-border/60 bg-background/70" onChange={(event) => setProjectName(event.target.value)} value={projectName} />
+                <Button className="w-full" disabled={createProjectMutation.isPending} onClick={() => void handleCreateProject()} variant="hero">
+                  {createProjectMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+                  Crea progetto
+                </Button>
+              </div>
+
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold uppercase tracking-[0.2em] text-muted-foreground">Progetti</h3>
+                  <span className="text-xs text-muted-foreground">{projects.length}</span>
+                </div>
+                <div className="space-y-2">
+                  {projects.map((project) => {
+                    const isActive = project.id === activeProjectId;
+                    return (
+                      <button
+                        className={`w-full rounded-2xl border px-4 py-3 text-left transition ${isActive ? "border-primary/50 bg-primary/10 shadow-soft" : "border-border/60 bg-card/70 hover:border-primary/30"}`}
+                        key={project.id}
+                        onClick={() => setSelectedProjectId(project.id)}
+                        type="button"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <p className="font-medium text-foreground">{project.name}</p>
+                            <p className="mt-1 text-xs text-muted-foreground">Aggiornato {new Date(project.updated_at).toLocaleString("it-IT")}</p>
+                          </div>
+                          <Film className="h-4 w-4 text-muted-foreground" />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          <div className="grid gap-6">
+            <Card className="surface-panel border-border/60">
+              <CardHeader className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+                <div>
+                  <CardTitle className="font-display text-3xl">{projects.find((project) => project.id === activeProjectId)?.name ?? "Crea il primo progetto"}</CardTitle>
+                  <p className="mt-2 text-sm leading-6 text-muted-foreground">
+                    Supporto pensato per molte clip, direct upload, metadata persistenti e base pronta per proxy preview server-side.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-3">
+                  <label>
+                    <input accept="video/*,image/*" className="hidden" multiple onChange={handleUploadFiles} type="file" />
+                    <span className="inline-flex h-11 cursor-pointer items-center justify-center gap-2 rounded-full bg-primary px-5 text-sm font-semibold text-primary-foreground shadow-soft transition hover:translate-y-[-1px]">
+                      {isUploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <UploadCloud className="h-4 w-4" />}
+                      Importa media
+                    </span>
+                  </label>
+                  <Button
+                    disabled={!activeProjectId || duplicateProjectMutation.isPending}
+                    onClick={() => activeProjectId && void duplicateProjectMutation.mutateAsync(activeProjectId)}
+                    variant="outline"
+                  >
+                    {duplicateProjectMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Copy className="h-4 w-4" />}
+                    Duplica
+                  </Button>
+                  <Button onClick={() => void Promise.all([projectsQuery.refetch(), assetsQuery.refetch(), jobsQuery.refetch()])} variant="ghost">
+                    <RefreshCcw className="h-4 w-4" />
+                    Aggiorna
+                  </Button>
+                </div>
+              </CardHeader>
+              <CardContent className="grid gap-4 md:grid-cols-3">
+                <div className="rounded-3xl border border-border/60 bg-secondary/35 p-5">
+                  <p className="text-xs uppercase tracking-[0.22em] text-muted-foreground">Media importati</p>
+                  <p className="mt-3 font-display text-4xl text-foreground">{assetsQuery.data?.length ?? 0}</p>
+                </div>
+                <div className="rounded-3xl border border-border/60 bg-secondary/35 p-5">
+                  <p className="text-xs uppercase tracking-[0.22em] text-muted-foreground">Durata totale</p>
+                  <p className="mt-3 font-display text-4xl text-foreground">{formatDuration(totalDuration)}</p>
+                </div>
+                <div className="rounded-3xl border border-border/60 bg-secondary/35 p-5">
+                  <p className="text-xs uppercase tracking-[0.22em] text-muted-foreground">Job coda</p>
+                  <p className="mt-3 font-display text-4xl text-foreground">{jobsQuery.data?.filter((job) => job.status !== "done").length ?? 0}</p>
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card className="surface-panel border-border/60">
+              <CardHeader>
+                <CardTitle className="font-display text-2xl">Asset library</CardTitle>
+                <p className="text-sm leading-6 text-muted-foreground">
+                  {uploadMessage ?? "Le thumbnail vengono caricate subito; il proxy job resta in coda finché non colleghiamo il worker FFmpeg server-side."}
+                </p>
+              </CardHeader>
+              <CardContent>
+                {assetsQuery.isLoading ? (
+                  <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                    {Array.from({ length: 3 }).map((_, index) => (
+                      <div className="h-64 animate-pulse rounded-3xl border border-border/60 bg-secondary/40" key={index} />
+                    ))}
+                  </div>
+                ) : assetsQuery.data?.length ? (
+                  <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+                    {assetsQuery.data.map((asset) => (
+                      <article className="group overflow-hidden rounded-[1.75rem] border border-border/60 bg-card/80 transition hover:-translate-y-1 hover:shadow-soft" key={asset.id}>
+                        <div className="relative aspect-[9/14] overflow-hidden border-b border-border/60 bg-secondary/50">
+                          {asset.thumbUrl ? (
+                            <img alt={asset.filename} className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.03]" loading="lazy" src={asset.thumbUrl} />
+                          ) : (
+                            <div className="flex h-full items-center justify-center">
+                              <Video className="h-10 w-10 text-muted-foreground" />
+                            </div>
+                          )}
+                          <div className="absolute left-3 top-3 rounded-full border border-border/60 bg-background/80 px-3 py-1 text-xs font-semibold uppercase tracking-[0.2em] text-foreground backdrop-blur">
+                            {asset.status}
+                          </div>
+                        </div>
+                        <div className="space-y-3 p-4">
+                          <div>
+                            <p className="line-clamp-1 font-medium text-foreground">{asset.filename}</p>
+                            <p className="mt-1 text-xs text-muted-foreground">{asset.mime_type}</p>
+                          </div>
+                          <dl className="grid grid-cols-2 gap-3 text-sm">
+                            <div>
+                              <dt className="text-xs uppercase tracking-[0.18em] text-muted-foreground">Durata</dt>
+                              <dd className="mt-1 text-foreground">{formatDuration(asset.duration_ms)}</dd>
+                            </div>
+                            <div>
+                              <dt className="text-xs uppercase tracking-[0.18em] text-muted-foreground">Peso</dt>
+                              <dd className="mt-1 text-foreground">{formatBytes(asset.size_bytes)}</dd>
+                            </div>
+                            <div>
+                              <dt className="text-xs uppercase tracking-[0.18em] text-muted-foreground">Frame</dt>
+                              <dd className="mt-1 text-foreground">{asset.width && asset.height ? `${asset.width}×${asset.height}` : "—"}</dd>
+                            </div>
+                            <div>
+                              <dt className="text-xs uppercase tracking-[0.18em] text-muted-foreground">Agg.</dt>
+                              <dd className="mt-1 text-foreground">{new Date(asset.updated_at).toLocaleDateString("it-IT")}</dd>
+                            </div>
+                          </dl>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="rounded-[2rem] border border-dashed border-border/70 bg-secondary/30 px-6 py-16 text-center">
+                    <UploadCloud className="mx-auto h-10 w-10 text-muted-foreground" />
+                    <h3 className="mt-4 font-display text-3xl text-foreground">Nessun asset ancora</h3>
+                    <p className="mx-auto mt-3 max-w-xl text-sm leading-6 text-muted-foreground">
+                      Carica video o immagini: il sistema salva originals, metadata e thumbnail, poi mette in coda il job proxy per la preview mobile.
+                    </p>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            <Card className="surface-panel border-border/60">
+              <CardHeader>
+                <CardTitle className="font-display text-2xl">Jobs pipeline</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {(jobsQuery.data ?? []).map((job) => (
+                  <div className="rounded-3xl border border-border/60 bg-secondary/30 p-4" key={job.id}>
+                    <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+                      <div>
+                        <p className="font-medium capitalize text-foreground">{job.type} • {job.status}</p>
+                        <p className="text-xs text-muted-foreground">{new Date(job.created_at).toLocaleString("it-IT")}</p>
+                      </div>
+                      <span className="text-sm font-semibold text-foreground">{job.progress}%</span>
+                    </div>
+                    <div className="mt-3 h-2 overflow-hidden rounded-full bg-muted">
+                      <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${job.progress}%` }} />
+                    </div>
+                    {job.error_message ? <p className="mt-3 text-sm text-destructive">{job.error_message}</p> : null}
+                  </div>
+                ))}
+
+                {!jobsQuery.data?.length ? (
+                  <p className="text-sm text-muted-foreground">Nessun job ancora: appena finalizzi un upload viene creato un job proxy in coda.</p>
+                ) : null}
+              </CardContent>
+            </Card>
+          </div>
+        </section>
+      </div>
+    </main>
+  );
+};

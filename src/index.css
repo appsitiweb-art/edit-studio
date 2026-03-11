@@ -1,0 +1,111 @@
+@import url("https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=Manrope:wght@400;500;600;700;800&display=swap");
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 218 35% 8%;
+    --foreground: 210 40% 98%;
+
+    --card: 220 31% 12%;
+    --card-foreground: 210 40% 98%;
+
+    --popover: 220 31% 12%;
+    --popover-foreground: 210 40% 98%;
+
+    --primary: 18 94% 61%;
+    --primary-foreground: 220 40% 10%;
+
+    --secondary: 221 27% 18%;
+    --secondary-foreground: 210 40% 98%;
+
+    --muted: 223 19% 22%;
+    --muted-foreground: 214 20% 73%;
+
+    --accent: 190 82% 59%;
+    --accent-foreground: 220 40% 10%;
+
+    --destructive: 0 78% 60%;
+    --destructive-foreground: 210 40% 98%;
+
+    --border: 218 21% 27%;
+    --input: 218 21% 27%;
+    --ring: 18 94% 61%;
+
+    --radius: 1.5rem;
+
+    --sidebar-background: 220 31% 12%;
+    --sidebar-foreground: 210 40% 98%;
+    --sidebar-primary: 18 94% 61%;
+    --sidebar-primary-foreground: 220 40% 10%;
+    --sidebar-accent: 221 27% 18%;
+    --sidebar-accent-foreground: 210 40% 98%;
+    --sidebar-border: 218 21% 27%;
+    --sidebar-ring: 18 94% 61%;
+  }
+
+  .dark {
+    --background: 218 35% 8%;
+    --foreground: 210 40% 98%;
+    --card: 220 31% 12%;
+    --card-foreground: 210 40% 98%;
+    --popover: 220 31% 12%;
+    --popover-foreground: 210 40% 98%;
+    --primary: 18 94% 61%;
+    --primary-foreground: 220 40% 10%;
+    --secondary: 221 27% 18%;
+    --secondary-foreground: 210 40% 98%;
+    --muted: 223 19% 22%;
+    --muted-foreground: 214 20% 73%;
+    --accent: 190 82% 59%;
+    --accent-foreground: 220 40% 10%;
+    --destructive: 0 78% 60%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 218 21% 27%;
+    --input: 218 21% 27%;
+    --ring: 18 94% 61%;
+    --sidebar-background: 220 31% 12%;
+    --sidebar-foreground: 210 40% 98%;
+    --sidebar-primary: 18 94% 61%;
+    --sidebar-primary-foreground: 220 40% 10%;
+    --sidebar-accent: 221 27% 18%;
+    --sidebar-accent-foreground: 210 40% 98%;
+    --sidebar-border: 218 21% 27%;
+    --sidebar-ring: 18 94% 61%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: "Manrope", sans-serif;
+    background-image: radial-gradient(circle at top, hsl(var(--primary) / 0.14), transparent 28%), linear-gradient(180deg, hsl(var(--background)), hsl(221 38% 6%));
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    font-family: "Space Grotesk", sans-serif;
+    letter-spacing: -0.04em;
+  }
+}
+
+@layer components {
+  .surface-panel {
+    @apply border border-border/60 bg-card/70 shadow-panel backdrop-blur-xl;
+  }
+}
+
